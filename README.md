@@ -3,6 +3,8 @@
 DCIMcopy copie les photos et vidéos de votre smartphone Android vers votre PC
 Windows, puis libère de la place sur le smartphone.
 
+Application faite pour ma mère.
+
 ![Fenêtre de DCIMcopy au démarrage](docs/capture.png)
 
 ## Utilisation
