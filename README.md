@@ -5,7 +5,7 @@ Windows, puis libère de la place sur le smartphone.
 
 Application faite pour ma mère.
 
-![Fenêtre de DCIMcopy au démarrage](docs/capture.png)
+![Fenêtre de DCIMcopy au démarrage](docs/screenshot_anim.png)
 
 ## Utilisation
 
