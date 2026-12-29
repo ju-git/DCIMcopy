@@ -10,6 +10,8 @@ pub enum Error {
     Unverified,
     /// Copié, mais la suppression ou le déplacement sur le smartphone a échoué.
     AfterCopy(Box<Error>),
+    /// Le dossier source choisi n'existe pas sur le smartphone.
+    SourceNotFound,
     Cancelled,
 }
 
@@ -38,6 +40,7 @@ impl Error {
             ),
             Self::Unverified => tr.get("err_unverified").into(),
             Self::AfterCopy(e) => tr.fmt("err_after_copy", &[("error", &e.text(tr))]),
+            Self::SourceNotFound => tr.get("err_source").into(),
             Self::Cancelled => tr.get("err_cancelled").into(),
         }
     }

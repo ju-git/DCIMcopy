@@ -1,6 +1,7 @@
 //! Accès au smartphone par l'API Windows Portable Devices (protocole MTP).
 
-use super::{date::Day, error::Result, usb};
+use super::error::{Error, Result};
+use super::{date::Day, usb};
 use std::mem::ManuallyDrop;
 use windows::Win32::Devices::PortableDevices::*;
 use windows::Win32::Foundation::{E_FAIL, E_OUTOFMEMORY, GENERIC_READ, GENERIC_WRITE, PROPERTYKEY, S_OK};
@@ -12,26 +13,26 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::Variant::{VT_DATE, VT_ERROR, VT_LPWSTR};
 use windows::core::{GUID, HRESULT, HSTRING, PWSTR};
 
-/// Dossier du smartphone recevant les photos déjà copiées.
-pub const OLD: &str = "OLD";
+/// Dossier de DCIM recevant, sur le smartphone, les photos déjà copiées.
+pub const COPIED: &str = "COPIED_TO_PC";
+pub const DCIM: &str = "DCIM";
 const DEFAULT_SOURCE: &str = "Camera";
 
 pub enum Probe {
     NoDevice,
     NoStorage,
     NoDcim,
-    Ready(Phone),
+    /// Smartphone et son dossier source par défaut.
+    Ready(Phone, Folder),
 }
 
-/// Dossier source possible : DCIM ou l'un de ses sous-dossiers directs.
+/// Dossier source sur le smartphone.
 #[derive(Clone, Debug)]
 pub struct Folder {
     /// Chemin affiché, par exemple `DCIM\Camera`.
     pub label: String,
-    /// Nom du sous-dossier, vide pour DCIM lui-même.
-    pub name: String,
     id: String,
-    dcim_id: String,
+    storage_id: String,
 }
 
 #[derive(Clone, Debug)]
@@ -44,7 +45,6 @@ pub struct MediaFile {
 }
 
 pub struct Phone {
-    pub folders: Vec<Folder>,
     pnp_id: String,
     device: IPortableDevice,
     content: IPortableDeviceContent,
@@ -65,15 +65,15 @@ struct Object {
 pub fn probe() -> Result<Probe> {
     let mut best = Probe::NoDevice;
     for id in device_ids()? {
-        let Ok(Some(mut phone)) = Phone::open(&id) else { continue };
-        match phone.find_folders() {
-            Ok(true) if !phone.folders.is_empty() => return Ok(Probe::Ready(phone)),
-            Ok(true) => best = Probe::NoDcim,
-            Ok(false) | Err(_) => {
-                if matches!(best, Probe::NoDevice) {
-                    best = Probe::NoStorage;
-                }
-            }
+        let Ok(Some(phone)) = Phone::open(&id) else { continue };
+        let storages = phone.storages().unwrap_or_default();
+        if let Some(folder) = phone.default_source(&storages) {
+            return Ok(Probe::Ready(phone, folder));
+        }
+        if !storages.is_empty() {
+            best = Probe::NoDcim;
+        } else if matches!(best, Probe::NoDevice) {
+            best = Probe::NoStorage;
         }
     }
     if matches!(best, Probe::NoDevice) && usb::adb_interface_present() {
@@ -99,7 +99,7 @@ fn device_ids() -> Result<Vec<String>> {
 }
 
 /// Copie puis libère une chaîne allouée par COM.
-fn take(p: PWSTR) -> String {
+pub(crate) fn take(p: PWSTR) -> String {
     if p.is_null() {
         return String::new();
     }
@@ -207,57 +207,74 @@ impl Phone {
                 return Ok(None);
             }
             let pnp_id = pnp_id.to_owned();
-            Ok(Some(Self { folders: Vec::new(), pnp_id, device, content, props }))
+            Ok(Some(Self { pnp_id, device, content, props }))
         }
     }
 
-    /// Remplit `folders` ; renvoie `false` si aucun stockage n'est accessible.
-    fn find_folders(&mut self) -> Result<bool> {
-        let storages = self.storages()?;
-        if storages.is_empty() {
-            return Ok(false);
-        }
-        let mut folders = Vec::new();
-        for storage in &storages {
-            let prefix =
-                if storages.len() > 1 { format!("{}\\", storage.name) } else { String::new() };
-            let Some(dcim) = self
-                .children(&storage.id, |_| true)?
-                .into_iter()
-                .find(|o| o.folder && o.name.eq_ignore_ascii_case("DCIM"))
-            else {
-                continue;
-            };
-            let folder = |name: String, id: String| Folder {
-                label: if name.is_empty() {
-                    format!("{prefix}DCIM")
-                } else {
-                    format!("{prefix}DCIM\\{name}")
-                },
-                name,
-                id,
-                dcim_id: dcim.id.clone(),
-            };
-            folders.push(folder(String::new(), dcim.id.clone()));
-            folders.extend(
-                self.children(&dcim.id, |_| true)?
-                    .into_iter()
-                    .filter(|o| o.folder && !o.name.starts_with('.') && !o.name.eq_ignore_ascii_case(OLD))
-                    .map(|o| folder(o.name, o.id)),
-            );
-        }
-        self.folders = folders;
-        Ok(true)
-    }
-
-    /// DCIM\Camera, ou DCIM si ce dossier n'existe pas.
-    pub fn default_folder(&self) -> usize {
-        self.folders.iter().position(|f| f.name.eq_ignore_ascii_case(DEFAULT_SOURCE)).unwrap_or(0)
+    /// Identifiant de l'appareil dans Windows.
+    pub fn id(&self) -> &str {
+        &self.pnp_id
     }
 
     /// Stockages accessibles ; aucun si le transfert de fichiers est désactivé.
     fn storages(&self) -> Result<Vec<Object>> {
-        Ok(self.children("DEVICE", |_| true)?.into_iter().filter(|o| o.storage).collect())
+        Ok(self.children("DEVICE", false, |_| true)?.into_iter().filter(|o| o.storage).collect())
+    }
+
+    /// Premier DCIM\Camera trouvé, sinon premier DCIM.
+    fn default_source(&self, storages: &[Object]) -> Option<Folder> {
+        let mut fallback = None;
+        for storage in storages {
+            let prefix =
+                if storages.len() > 1 { format!("{}\\", storage.name) } else { String::new() };
+            let Ok(Some(dcim)) = self.subfolder(&storage.id, DCIM) else { continue };
+            let label = format!("{prefix}{}", dcim.name);
+            let storage_id = storage.id.clone();
+            if let Ok(Some(camera)) = self.subfolder(&dcim.id, DEFAULT_SOURCE) {
+                let label = format!("{label}\\{}", camera.name);
+                return Some(Folder { label, id: camera.id, storage_id });
+            }
+            fallback.get_or_insert(Folder { label, id: dcim.id, storage_id });
+        }
+        fallback
+    }
+
+    /// Retrouve un dossier d'après les noms affichés par Windows, en partant
+    /// du nom du stockage.
+    pub fn resolve(&self, path: &[String]) -> Result<Folder> {
+        let (first, rest) = path.split_first().ok_or(Error::SourceNotFound)?;
+        let mut storages = self.storages()?;
+        // Windows peut nommer le stockage autrement : à défaut de nom
+        // identique, le chemin doit exister dans un seul stockage.
+        if storages.iter().any(|s| s.name == *first) {
+            storages.retain(|s| s.name == *first);
+        }
+        let mut found = Vec::new();
+        for storage in &storages {
+            if let Some(id) = self.descend(&storage.id, rest)? {
+                found.push((id, storage.id.clone()));
+            }
+        }
+        match (found.pop(), found.is_empty()) {
+            (Some((id, storage_id)), true) => Ok(Folder { label: path.join("\\"), id, storage_id }),
+            _ => Err(Error::SourceNotFound),
+        }
+    }
+
+    fn descend(&self, from: &str, path: &[String]) -> Result<Option<String>> {
+        let mut id = from.to_owned();
+        for name in path {
+            match self.subfolder(&id, name)? {
+                Some(folder) => id = folder.id,
+                None => return Ok(None),
+            }
+        }
+        Ok(Some(id))
+    }
+
+    fn subfolder(&self, parent: &str, name: &str) -> Result<Option<Object>> {
+        let children = self.children(parent, false, |_| true)?;
+        Ok(children.into_iter().find(|o| o.folder && o.name.eq_ignore_ascii_case(name)))
     }
 
     /// Revérifie les deux premières étapes : smartphone branché et stockage accessible.
@@ -270,7 +287,7 @@ impl Phone {
     /// `progress` reçoit le nombre d'objets lus et renvoie `false` pour arrêter.
     pub fn list(&self, folder: &Folder, progress: impl FnMut(usize) -> bool) -> Result<Vec<MediaFile>> {
         let mut files: Vec<MediaFile> = self
-            .children(&folder.id, progress)?
+            .children(&folder.id, true, progress)?
             .into_iter()
             .filter(|o| !o.folder && !o.name.is_empty() && !o.name.starts_with('.'))
             .map(|o| MediaFile {
@@ -287,7 +304,14 @@ impl Phone {
         Ok(files)
     }
 
-    fn children(&self, parent: &str, mut progress: impl FnMut(usize) -> bool) -> Result<Vec<Object>> {
+    /// Contenu direct d'un objet. Sans `strict`, un élément illisible est
+    /// ignoré : il ne doit pas empêcher de trouver un stockage ou un dossier.
+    fn children(
+        &self,
+        parent: &str,
+        strict: bool,
+        mut progress: impl FnMut(usize) -> bool,
+    ) -> Result<Vec<Object>> {
         let keys = keys(&[
             WPD_OBJECT_ORIGINAL_FILE_NAME,
             WPD_OBJECT_NAME,
@@ -307,10 +331,14 @@ impl Phone {
                 status.ok()?;
                 let ids: Vec<String> = ids[..count as usize].iter().map(|p| take(*p)).collect();
                 for id in ids {
-                    objects.push(self.object(id, &keys)?);
+                    match self.object(id, &keys) {
+                        Ok(object) => objects.push(object),
+                        Err(e) if strict => return Err(e),
+                        Err(_) => {}
+                    }
                 }
                 if !progress(objects.len()) {
-                    return Err(super::error::Error::Cancelled);
+                    return Err(Error::Cancelled);
                 }
                 if status != S_OK || count == 0 {
                     return Ok(objects);
@@ -381,19 +409,20 @@ impl Phone {
         check(results)
     }
 
-    /// Trouve ou crée DCIM\OLD sur le stockage du dossier source.
-    pub(super) fn old_folder(&self, source: &Folder) -> Result<String> {
-        if let Some(old) = self
-            .children(&source.dcim_id, |_| true)?
-            .into_iter()
-            .find(|o| o.folder && o.name.eq_ignore_ascii_case(OLD))
-        {
-            return Ok(old.id);
+    /// Trouve ou crée DCIM\COPIED_TO_PC sur le stockage du dossier source.
+    pub(super) fn copied_folder(&self, source: &Folder) -> Result<String> {
+        let dcim = self.find_or_create(&source.storage_id, DCIM)?;
+        self.find_or_create(&dcim, COPIED)
+    }
+
+    fn find_or_create(&self, parent: &str, name: &str) -> Result<String> {
+        if let Some(folder) = self.subfolder(parent, name)? {
+            return Ok(folder.id);
         }
         unsafe {
             let v = values()?;
-            let name = HSTRING::from(OLD);
-            v.SetStringValue(&WPD_OBJECT_PARENT_ID, &HSTRING::from(&source.dcim_id))?;
+            let name = HSTRING::from(name);
+            v.SetStringValue(&WPD_OBJECT_PARENT_ID, &HSTRING::from(parent))?;
             v.SetStringValue(&WPD_OBJECT_NAME, &name)?;
             v.SetStringValue(&WPD_OBJECT_ORIGINAL_FILE_NAME, &name)?;
             v.SetGuidValue(&WPD_OBJECT_CONTENT_TYPE, &WPD_CONTENT_TYPE_FOLDER)?;

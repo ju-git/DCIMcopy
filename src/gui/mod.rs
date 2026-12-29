@@ -1,10 +1,12 @@
 //! Interface graphique : une boîte de dialogue Win32 sans modèle externe.
 
 mod draw;
+mod explorer;
 mod worker;
 
 use crate::core::copy::{Action, Layout, Progress, Report, failures_text, report_text};
-use crate::core::device::MediaFile;
+use crate::core::date::Day;
+use crate::core::device::{COPIED, DCIM, MediaFile};
 use crate::core::selection::{Check, DateTree, Kind};
 use crate::i18n::Tr;
 use draw::{History, Picture};
@@ -24,7 +26,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetFocus, VK_SPA
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, PCWSTR, w};
-use worker::{Command, Event, Shared, Stage};
+use worker::{Command, Event, Shared, Source, Stage};
 
 /// Taille de la zone client, en pixels à 96 ppp comme toutes les positions.
 const SIZE: (i32, i32) = (780, 560);
@@ -50,11 +52,12 @@ const ADVANCED: i32 = 113;
 const ACTION_GROUP: i32 = 114;
 const ACTION_DELETE: i32 = 115;
 const ACTION_KEEP: i32 = 116;
-const ACTION_OLD: i32 = 117;
+const ACTION_MOVE: i32 = 117;
 const SOURCE_LABEL: i32 = 118;
 const SOURCE: i32 = 119;
 const LAYOUT_LABEL: i32 = 120;
 const LAYOUT: i32 = 121;
+const SOURCE_BROWSE: i32 = 122;
 const FILTER_HINT: i32 = 130;
 const TREE: i32 = 131;
 const SUMMARY: i32 = 132;
@@ -70,7 +73,7 @@ const BACK: i32 = 150;
 const ACTIONS: [(i32, &str, Action); 3] = [
     (ACTION_DELETE, "action_delete", Action::Delete),
     (ACTION_KEEP, "action_keep", Action::Keep),
-    (ACTION_OLD, "action_old", Action::MoveToOld),
+    (ACTION_MOVE, "action_move", Action::MoveToCopied),
 ];
 const LAYOUTS: [(&str, Layout); 3] = [
     ("layout_flat", Layout::Flat),
@@ -129,18 +132,21 @@ fn controls() -> Vec<Control> {
     add(DEST, edit, tab | ES_AUTOHSCROLL as u32, true, On(Options), [16, 150, 700, 24], "");
     add(BROWSE, button, tab, false, On(Options), [724, 149, 40, 26], "...");
     add(ADVANCED, button, tab, false, On(Options), [16, 188, 200, 28], "advanced_show");
-    add(ACTION_GROUP, button, BS_GROUPBOX as u32, false, Advanced, [16, 228, 748, 112], "action_title");
+    add(SOURCE_LABEL, label, 0, false, Advanced, [16, 235, 240, 20], "source_label");
+    let read_only = tab | (ES_AUTOHSCROLL | ES_READONLY) as u32;
+    add(SOURCE, edit, read_only, true, Advanced, [264, 231, 452, 24], "");
+    add(SOURCE_BROWSE, button, tab, false, Advanced, [724, 230, 40, 26], "...");
+    add(LAYOUT_LABEL, label, 0, false, Advanced, [16, 272, 240, 20], "layout_label");
+    add(LAYOUT, combo, drop, false, Advanced, [264, 268, 500, 200], "");
+    add(ACTION_GROUP, button, BS_GROUPBOX as u32, false, Advanced, [16, 308, 748, 112], "action_title");
     for (i, (id, text, _)) in ACTIONS.into_iter().enumerate() {
         let first = if i == 0 { WS_GROUP.0 | tab } else { 0 };
-        let y = 252 + 27 * i as i32;
+        let y = 332 + 27 * i as i32;
         add(id, button, radio | first, false, Advanced, [32, y, 700, 22], text);
     }
-    add(SOURCE_LABEL, label, WS_GROUP.0, false, Advanced, [16, 359, 200, 20], "source_label");
-    add(SOURCE, combo, drop, false, Advanced, [224, 355, 540, 240], "");
-    add(LAYOUT_LABEL, label, 0, false, Advanced, [16, 395, 200, 20], "layout_label");
-    add(LAYOUT, combo, drop, false, Advanced, [224, 391, 540, 200], "");
 
-    add(FILTER_HINT, label, SS_NOPREFIX, false, On(Photos), [16, 122, 748, 20], "");
+    // WS_GROUP termine le groupe des boutons radio.
+    add(FILTER_HINT, label, SS_NOPREFIX | WS_GROUP.0, false, On(Photos), [16, 122, 748, 20], "");
     add(TREE, WC_TREEVIEWW, tree, true, On(Photos), [16, 146, 748, 312], "");
     add(SUMMARY, label, SS_NOPREFIX, false, On(Photos), [16, 466, 460, 40], "");
 
@@ -167,8 +173,12 @@ struct State {
     page: Page,
     stage: Stage,
     advanced: bool,
-    folders: Vec<String>,
-    folder: usize,
+    /// Identifiant du smartphone auquel se rapportent les champs suivants.
+    phone: String,
+    source: Source,
+    source_label: String,
+    /// Jours décochés avant une coupure de la connexion.
+    excluded: Vec<Day>,
     scan: Scan,
     files: Vec<MediaFile>,
     tree: DateTree,
@@ -181,6 +191,8 @@ struct State {
     elapsed: u64,
     /// Copie terminée : le bouton ferme la fenêtre.
     finished: bool,
+    /// Copie menée à son terme, sans annulation ni interruption.
+    complete: bool,
     /// Fermeture demandée pendant la copie.
     closing: bool,
 }
@@ -196,6 +208,7 @@ struct App {
     state: RefCell<State>,
     dpi: Cell<u32>,
     font: Cell<HFONT>,
+    bold: Cell<HFONT>,
     checks: Cell<HIMAGELIST>,
 }
 
@@ -254,6 +267,7 @@ impl App {
         let (commands, command_rx) = channel();
         let (event_tx, events) = channel();
         let shared = Arc::new(Shared::default());
+        explorer::watch(shared.clone());
         let window = hwnd.0 as isize;
         worker::spawn(command_rx, shared.clone(), move |event| {
             if event_tx.send(event).is_ok() {
@@ -278,8 +292,10 @@ impl App {
                 page: Page::Help,
                 stage: Stage::Phone,
                 advanced: false,
-                folders: Vec::new(),
-                folder: 0,
+                phone: String::new(),
+                source: None,
+                source_label: String::new(),
+                excluded: Vec::new(),
                 scan: Scan::Running(0),
                 files: Vec::new(),
                 tree: DateTree::default(),
@@ -291,10 +307,12 @@ impl App {
                 recent: Vec::new(),
                 elapsed: 0,
                 finished: false,
+                complete: false,
                 closing: false,
             }),
             dpi: Cell::new(96),
             font: Cell::default(),
+            bold: Cell::default(),
             checks: Cell::default(),
         }
     }
@@ -391,14 +409,19 @@ impl App {
             let _ = SystemParametersInfoForDpi(
                 SPI_GETNONCLIENTMETRICS.0, size, Some((&raw mut metrics).cast()), 0, dpi,
             );
-            let font = CreateFontIndirectW(&metrics.lfMessageFont);
+            let mut logfont = metrics.lfMessageFont;
+            let regular = CreateFontIndirectW(&logfont);
+            logfont.lfWeight = 700;
+            let bold = CreateFontIndirectW(&logfont);
             for c in &self.controls {
                 let hwnd = self.item(c.id);
+                let font = if matches!(c.id, NEXT | BACK) { bold } else { regular };
                 SendMessageW(hwnd, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
                 let [x, y, w, h] = c.rect.map(px);
                 let _ = MoveWindow(hwnd, x, y, w, h, true);
             }
-            let _ = DeleteObject(self.font.replace(font).into());
+            let _ = DeleteObject(self.font.replace(regular).into());
+            let _ = DeleteObject(self.bold.replace(bold).into());
 
             let checks = draw::check_images(self.item(TREE), dpi);
             self.send(TREE, TVM_SETIMAGELIST, TVSIL_STATE as usize, checks.0);
@@ -466,7 +489,7 @@ impl App {
             Stage::Storage => "status_storage",
             Stage::Dcim => "status_dcim",
         };
-        self.set_text(STATUS, &format!("{}\n{}", self.tr.get(key), self.tr.get("status_auto")));
+        self.set_text(STATUS, self.tr.get(key));
         self.redraw(PICTURE);
         self.redraw(STEPS);
     }
@@ -522,12 +545,9 @@ impl App {
                 drop(st);
                 self.show(Page::Options);
             }
-            SOURCE if code == CBN_SELCHANGE => {
-                let index = self.send(SOURCE, CB_GETCURSEL, 0, 0);
-                if index >= 0 && index as usize != self.state.borrow().folder {
-                    self.start_scan(index as usize);
-                }
-            }
+            SOURCE_BROWSE => self.choose_source(),
+            // Le nom de la dernière étape dépend de l'action.
+            ACTION_DELETE | ACTION_KEEP | ACTION_MOVE if code == BN_CLICKED => self.redraw(STEPS),
             _ => {}
         }
     }
@@ -544,21 +564,35 @@ impl App {
                     self.show_stage();
                 }
             }
-            Event::Ready { folders, default } if page != Page::Copy => {
-                self.send(SOURCE, CB_RESETCONTENT, 0, 0);
-                for folder in &folders {
-                    self.combo_add(SOURCE, folder);
-                }
-                let previous = {
+            Event::Ready { phone, source } if page != Page::Copy => {
+                let same = {
                     let mut st = self.state.borrow_mut();
-                    let label = st.folders.get(st.folder).cloned();
-                    st.folders = folders;
-                    label.and_then(|l| st.folders.iter().position(|f| *f == l))
+                    let same = st.phone == phone;
+                    if !same {
+                        st.phone = phone;
+                        st.source = None;
+                        st.excluded.clear();
+                    }
+                    if st.source.is_none() {
+                        st.source_label = source;
+                    }
+                    same
                 };
-                let folder = previous.unwrap_or(default);
-                self.send(SOURCE, CB_SETCURSEL, folder, 0);
-                self.start_scan(folder);
-                self.show(Page::Options);
+                self.start_scan();
+                // Après une brève coupure, l'écran affiché est conservé. Avec un
+                // autre smartphone, la sélection est à refaire.
+                if page == Page::Help || (page == Page::Photos && !same) {
+                    self.show(Page::Options);
+                }
+            }
+            Event::Lost if page != Page::Copy => {
+                {
+                    let mut st = self.state.borrow_mut();
+                    if !st.tree.nodes.is_empty() {
+                        st.excluded = st.tree.unselected();
+                    }
+                }
+                self.reset_scan();
             }
             Event::Scanning { generation, count } if self.is_current(generation) => {
                 self.state.borrow_mut().scan = Scan::Running(count);
@@ -572,7 +606,9 @@ impl App {
                     let mut st = self.state.borrow_mut();
                     match result {
                         Ok(files) => {
-                            st.tree = DateTree::new(&files);
+                            let mut tree = DateTree::new(&files);
+                            tree.exclude(&st.excluded);
+                            st.tree = tree;
                             st.files = files;
                             st.scan = Scan::Done;
                         }
@@ -613,6 +649,63 @@ impl App {
         }
     }
 
+    /// Choisit le dossier source dans le smartphone avec le sélecteur de Windows.
+    fn choose_source(&self) {
+        let phone = self.state.borrow().phone.clone();
+        let Some(path) = self.pick_source(&phone) else { return };
+        // Le smartphone a pu changer pendant que le sélecteur était ouvert.
+        let current = self.state.borrow().phone == phone;
+        let copied = matches!(&path[..], [.., parent, name]
+            if parent.eq_ignore_ascii_case(DCIM) && name.eq_ignore_ascii_case(COPIED));
+        if path.is_empty() || copied || !current {
+            self.message_box(self.tr.get("source_error"), MB_ICONWARNING);
+            return;
+        }
+        {
+            let mut st = self.state.borrow_mut();
+            st.source_label = path.join("\\");
+            st.source = Some(path);
+            st.excluded.clear();
+        }
+        self.start_scan();
+    }
+
+    /// Noms des dossiers depuis le stockage ; vide si le dossier choisi n'est
+    /// pas dans le smartphone, `None` si le choix est annulé.
+    fn pick_source(&self, phone: &str) -> Option<Vec<String>> {
+        let name = |item: &IShellItem, kind: SIGDN| {
+            unsafe { item.GetDisplayName(kind) }.map(crate::core::device::take).unwrap_or_default()
+        };
+        let phone = phone.to_lowercase();
+        unsafe {
+            let dialog: IFileOpenDialog =
+                CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+            // Sans FOS_FORCEFILESYSTEM : un smartphone n'a pas de lettre de lecteur.
+            dialog.SetOptions(FOS_PICKFOLDERS | FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR).ok()?;
+            dialog.SetTitle(&HSTRING::from(self.tr.get("source_pick"))).ok()?;
+            // S'ouvre directement sur le smartphone, situé dans « Ce PC ».
+            let root = format!("::{{20D04FE0-3AEA-1069-A2D8-08002B30309D}}\\{phone}");
+            let root: windows::core::Result<IShellItem> =
+                SHCreateItemFromParsingName(&HSTRING::from(root), None);
+            if let Ok(root) = root {
+                let _ = dialog.SetFolder(&root);
+            }
+            dialog.Show(Some(self.hwnd)).ok()?;
+
+            let mut item = dialog.GetResult().ok()?;
+            let mut path = Vec::new();
+            while !name(&item, SIGDN_DESKTOPABSOLUTEPARSING).to_lowercase().ends_with(&phone) {
+                path.push(name(&item, SIGDN_NORMALDISPLAY));
+                match item.GetParent() {
+                    Ok(parent) => item = parent,
+                    Err(_) => return Some(Vec::new()), // hors du smartphone
+                }
+            }
+            path.reverse();
+            Some(path)
+        }
+    }
+
     fn destination(&self) -> PathBuf {
         PathBuf::from(self.text(DEST).trim())
     }
@@ -638,17 +731,31 @@ impl App {
 
     // --- Choix des photos ---------------------------------------------------
 
-    fn start_scan(&self, folder: usize) {
-        {
+    fn start_scan(&self) {
+        let generation = self.reset_scan();
+        let (source, label) = {
+            let st = self.state.borrow();
+            (st.source.clone(), st.source_label.clone())
+        };
+        self.set_text(SOURCE, &label);
+        let _ = self.commands.send(Command::Scan { generation, source });
+    }
+
+    /// Vide la liste et périme la lecture en cours ; renvoie le nouveau numéro.
+    fn reset_scan(&self) -> u64 {
+        let generation = self.shared.generation.fetch_add(1, Ordering::Relaxed) + 1;
+        let page = {
             let mut st = self.state.borrow_mut();
-            st.folder = folder;
             st.scan = Scan::Running(0);
             st.files.clear();
             st.tree = DateTree::default();
-        }
+            st.page
+        };
         self.fill_tree();
-        let generation = self.shared.generation.fetch_add(1, Ordering::Relaxed) + 1;
-        let _ = self.commands.send(Command::Scan { generation, folder });
+        if page == Page::Photos {
+            self.update_photos();
+        }
+        generation
     }
 
     fn fill_tree(&self) {
@@ -770,7 +877,7 @@ impl App {
     fn update_photos(&self) {
         let (hint, summary, ready) = {
             let st = self.state.borrow();
-            let folder = st.folders.get(st.folder).map_or("", String::as_str);
+            let folder = st.source_label.as_str();
             let (count, bytes) = st.tree.selected();
             match &st.scan {
                 Scan::Running(n) => {
@@ -806,7 +913,7 @@ impl App {
     // --- Copie --------------------------------------------------------------
 
     fn start_copy(&self) {
-        let (files, folder) = {
+        let (files, source) = {
             let mut st = self.state.borrow_mut();
             let files: Vec<MediaFile> =
                 st.files.iter().filter(|f| st.tree.is_selected(f.day)).cloned().collect();
@@ -817,13 +924,13 @@ impl App {
             st.progress = Progress { files_total: files.len(), ..Default::default() };
             st.started = now;
             st.sampled = (now, 0);
-            (files, st.folder)
+            (files, st.source.clone())
         };
         let layout = self.send(LAYOUT, CB_GETCURSEL, 0, 0).max(0) as usize;
         self.send(PROGRESS, PBM_SETRANGE32, 0, files.len() as isize);
         let _ = self.commands.send(Command::Copy {
             files,
-            folder,
+            source,
             destination: self.destination(),
             action: self.action().1,
             layout: LAYOUTS[layout].1,
@@ -899,6 +1006,7 @@ impl App {
         let (closing, average) = {
             let mut st = self.state.borrow_mut();
             st.finished = true;
+            st.complete = !report.cancelled && !report.aborted;
             let seconds = st.started.elapsed().as_secs_f64().max(0.001);
             (st.closing, st.progress.bytes_done as f64 / seconds)
         };
@@ -924,12 +1032,18 @@ impl App {
         let stage = st.stage as usize;
         match item.CtlID as i32 {
             STEPS => {
-                let labels = ["step_phone", "step_storage", "step_dcim", "step_options", "step_photos"]
-                    .map(|k| self.tr.get(k));
+                let last = match self.action().1 {
+                    Action::Keep => "step_copy",
+                    Action::Delete | Action::MoveToCopied => "step_transfer",
+                };
+                let keys =
+                    ["step_phone", "step_storage", "step_dcim", "step_options", "step_photos", last];
+                let labels = keys.map(|k| self.tr.get(k));
                 let current = match st.page {
                     Page::Help => stage,
                     Page::Options => 3,
                     Page::Photos => 4,
+                    Page::Copy if st.complete => 6,
                     Page::Copy => 5,
                 };
                 draw::steps(dc, rect, font, dpi, &labels, current);

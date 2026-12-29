@@ -4,7 +4,7 @@
 //! taille vérifiée.
 
 use super::date::{Day, ole_to_system_time};
-use super::device::{Folder, MediaFile, Phone};
+use super::device::{COPIED, DCIM, Folder, MediaFile, Phone};
 use super::error::{Error, Result};
 use crate::i18n::Tr;
 use std::fs::{self, File};
@@ -21,7 +21,7 @@ pub enum Action {
     #[default]
     Delete,
     Keep,
-    MoveToOld,
+    MoveToCopied,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -104,11 +104,11 @@ pub fn run(
     };
     on_progress(progress);
 
-    let old = match job.action {
-        Action::MoveToOld => match phone.old_folder(&job.source) {
+    let copied_folder = match job.action {
+        Action::MoveToCopied => match phone.copied_folder(&job.source) {
             Ok(id) => id,
             Err(e) => {
-                report.failed.push(("DCIM/OLD".into(), e));
+                report.failed.push((format!("{DCIM}/{COPIED}"), e));
                 report.aborted = true;
                 return report;
             }
@@ -127,7 +127,7 @@ pub fn run(
                 Action::Keep => Ok(()),
                 _ if file.size.is_none() => return Err(Error::Unverified),
                 Action::Delete => phone.delete(file),
-                Action::MoveToOld => phone.move_to(file, &old),
+                Action::MoveToCopied => phone.move_to(file, &copied_folder),
             };
             after.map(|()| outcome).map_err(|e| Error::AfterCopy(Box::new(e)))
         });
