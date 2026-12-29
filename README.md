@@ -5,7 +5,8 @@ Windows, puis libère de la place sur le smartphone.
 
 Application faite pour ma mère.
 
-![Fenêtre de DCIMcopy au démarrage](docs/screenshot_anim.png)
+
+![Les étapes de DCIMcopy, du branchement à la fin du transfert](docs/screenshot_anim.png)
 
 ## Utilisation
 
@@ -59,8 +60,12 @@ Illustrations : PNG, 1496 × 660 conseillé.
 
 ## Choix de conception
 
-- Source : `DCIM/Camera` sans ses sous-dossiers ; un autre dossier de DCIM peut
-  être choisi, sauf `OLD`.
+- Source : `DCIM/Camera` sans ses sous-dossiers ; un autre dossier du smartphone
+  peut être choisi, sauf `DCIM/COPIED_TO_PC`, qui reçoit les photos déplacées.
+- Connexion : certains smartphones coupent puis rétablissent l'USB à l'activation
+  du transfert de fichiers. Une étape validée n'est perdue qu'après 8 secondes.
+- Explorateur : la fenêtre ouverte par Windows à la connexion du smartphone est
+  fermée ; celles qui étaient déjà ouvertes ne le sont pas.
 - Date : lue dans le nom du fichier, sinon date de modification du smartphone.
 - Même nom et même contenu : considéré comme déjà copié. Contenu différent :
   copié sous `nom (2).ext`.

@@ -110,6 +110,20 @@ impl DateTree {
         }
     }
 
+    /// Jours décochés, pour les retrouver après une nouvelle lecture.
+    pub fn unselected(&self) -> Vec<Day> {
+        let off = self.leaves.iter().filter(|&(_, &i)| self.nodes[i].check == Check::Off);
+        off.map(|(&day, _)| day).collect()
+    }
+
+    pub fn exclude(&mut self, days: &[Day]) {
+        for day in days {
+            if let Some(&index) = self.leaves.get(day) {
+                self.set(index, Check::Off);
+            }
+        }
+    }
+
     pub fn is_selected(&self, day: Day) -> bool {
         self.leaves.get(&day).is_some_and(|&i| self.nodes[i].check == Check::On)
     }
